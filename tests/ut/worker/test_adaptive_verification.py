@@ -11,9 +11,12 @@ from vllm.config import CUDAGraphMode
 from vllm.v1.attention.backend import AttentionCGSupport
 from vllm.v1.worker.gpu.model_runner import GPUModelRunner
 from vllm.v1.worker.gpu.spec_decode.dspark.speculator import DSparkSpeculator
+from vllm.v1.worker.gpu.spec_decode.speculator import DraftModelSpeculator
 
+import vllm_ascend.worker.v2.aclgraph_utils as graph_module
 import vllm_ascend.worker.v2.spec_decode.dspark.speculator as speculator_module
 from vllm_ascend.ascend_forward_context import get_mrv2_in_profile_run
+from vllm_ascend.attention.attention_v1 import AscendAttentionBackend
 from vllm_ascend.attention.dsa_v1 import AscendDSAMetadataBuilder
 from vllm_ascend.attention.indexer import AscendSFAIndexerMetadataBuilder
 from vllm_ascend.attention.sfa_v1 import AscendSFAMetadataBuilder
@@ -24,6 +27,46 @@ from vllm_ascend.worker.v2.model_runner import NPUModelRunner
 from vllm_ascend.worker.v2.spec_decode.dspark.speculator import AscendDSparkSpeculator
 
 _NATIVE_TORCH_SUM = torch.sum
+
+
+@pytest.mark.parametrize("capture_sizes,accepted", [([], False), ([1], False), ([2], True), ([1, 8], True)])
+def test_scenario_fia_requires_real_graph_capacity(monkeypatch, capture_sizes, accepted):
+    monkeypatch.setenv("VLLM_ASCEND_FA4_TARGET_ATTN", "0")
+    runner = NPUModelRunner.__new__(NPUModelRunner)
+    runner.speculator = Mock(spec=DraftModelSpeculator)
+    runner.speculator.attn_groups = [[SimpleNamespace(backend=AscendAttentionBackend)]]
+    runner.cudagraph_manager = SimpleNamespace(
+        cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY,
+        varlen_decode=True,
+        capture_sizes=capture_sizes,
+    )
+    if accepted:
+        runner._validate_scenario_verification_backends({AscendAttentionBackend})
+    else:
+        with pytest.raises(ValueError, match="FULL decode graph that can hold an anchor and a draft"):
+            runner._validate_scenario_verification_backends({AscendAttentionBackend})
+
+
+@pytest.mark.parametrize("updatable", [False, True])
+def test_full_replay_is_marked_only_after_the_target_graph_runs(monkeypatch, updatable):
+    manager = graph_module.ModelAclGraphManager.__new__(graph_module.ModelAclGraphManager)
+    manager.full_replay_completed = False
+    manager.update_stream = Mock()
+    manager.vllm_config = object()
+    manager.model_runner = SimpleNamespace(attn_groups=[], model_state=SimpleNamespace(attn_metadata={}))
+    monkeypatch.setattr(graph_module, "set_current_vllm_config", lambda _: nullcontext())
+    monkeypatch.setattr(graph_module, "_get_graph_update_backend", lambda _: object())
+    monkeypatch.setattr(graph_module, "use_updatable_graph", lambda _: updatable)
+    replay = Mock(side_effect=RuntimeError("replay failed"))
+    monkeypatch.setattr(manager, "_updatable_graph_replay" if updatable else "_graph_relay", replay)
+    desc = SimpleNamespace(num_tokens=8)
+    with pytest.raises(RuntimeError, match="replay failed"):
+        manager.run_fullgraph(desc)
+    assert not manager.full_replay_completed
+
+    replay.side_effect = None
+    assert manager.run_fullgraph(desc) is replay.return_value
+    assert manager.full_replay_completed
 
 
 @pytest.mark.parametrize(

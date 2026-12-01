@@ -1,10 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 
-from types import SimpleNamespace
+from types import MethodType, SimpleNamespace
+from unittest.mock import Mock
 
 import numpy as np
 import pytest
 from pydantic import ValidationError
+from vllm.config import SpeculativeConfig
 from vllm.exceptions import VLLMValidationError
 from vllm.v1.worker.gpu.spec_decode.rejection_sampler import _iter_request_chunks
 from vllm.v1.worker.gpu.structured_outputs import _build_grammar_mapping
@@ -59,8 +61,15 @@ def test_defaults_and_clamping_use_the_engine_width():
         ScenarioVerificationConfig(default_verify_tokens=7).validate_width(6)
 
 
-def test_scenario_requires_compatible_engine():
-    spec = SimpleNamespace(method="dspark", num_speculative_tokens=7, enable_adaptive_verification=False)
+@pytest.fixture
+def scenario_engine():
+    spec = SimpleNamespace(
+        method="dspark",
+        num_speculative_tokens=7,
+        enable_adaptive_verification=False,
+        num_speculative_tokens_per_batch_size=None,
+    )
+    spec.uses_dynamic_speculative_decoding = MethodType(SpeculativeConfig.uses_dynamic_speculative_decoding, spec)
     parallel = SimpleNamespace(data_parallel_size=1, enable_batch_sharded_sampling=False)
     model = SimpleNamespace(enforce_eager=False, is_hybrid=True)
     config = SimpleNamespace(
@@ -79,6 +88,12 @@ def test_scenario_requires_compatible_engine():
         kvpp_config=SimpleNamespace(size=1),
         xlite_graph_config=SimpleNamespace(enabled=False),
     )
+    return config, ascend
+
+
+def test_scenario_requires_compatible_engine(scenario_engine):
+    config, ascend = scenario_engine
+    spec = config.speculative_config
     validate_scenario_verification_config(config, ascend)
     spec.enable_adaptive_verification = True
     with pytest.raises(ValueError, match="enable_adaptive_verification"):
@@ -88,9 +103,33 @@ def test_scenario_requires_compatible_engine():
     with pytest.raises(ValueError, match="Mamba cache mode align"):
         validate_scenario_verification_config(config, ascend)
     config.cache_config.mamba_cache_mode = "align"
-    parallel.data_parallel_size = 2
+    config.parallel_config.data_parallel_size = 2
     with pytest.raises(ValueError, match="DP=1"):
         validate_scenario_verification_config(config, ascend)
+
+
+@pytest.mark.parametrize("rollback_k", [None, 3], ids=["remove-speculation", "reduce-draft-width"])
+def test_disabled_scenario_keeps_legacy_default_without_blocking_rollback(scenario_engine, rollback_k):
+    config, ascend = scenario_engine
+    ascend.scenario_verification_config = ScenarioVerificationConfig(enabled=False, default_verify_tokens=6)
+    if rollback_k is None:
+        config.speculative_config = None
+    else:
+        config.speculative_config.num_speculative_tokens = rollback_k
+    validate_scenario_verification_config(config, ascend)
+
+    ascend.scenario_verification_config = ScenarioVerificationConfig(enabled=True, default_verify_tokens=6)
+    with pytest.raises(ValueError, match="default_verify_tokens|requires DSpark"):
+        validate_scenario_verification_config(config, ascend)
+
+
+def test_scenario_rejects_dynamic_draft_width(scenario_engine):
+    config, ascend = scenario_engine
+    config.speculative_config.num_speculative_tokens_per_batch_size = [(1, 16, 3)]
+    with pytest.raises(ValueError, match="num_speculative_tokens_per_batch_size"):
+        validate_scenario_verification_config(config, ascend)
+    ascend.scenario_verification_config = ScenarioVerificationConfig(enabled=False)
+    validate_scenario_verification_config(config, ascend)
 
 
 def make_manager() -> FixedVerificationManager:
@@ -124,12 +163,41 @@ def test_pure_speculative_graph_allows_zero_rows_and_requires_some_verified_draf
     assert manager.batch_can_replay(has_prefill=False)
     manager.clear_plan()
 
-    assert manager.get_num_tokens({"zero": 8}, {"zero": [0] * 7}) == 1
+    manager.register_request("zero-other", 0)
+    zero_requests = {"zero": 8, "zero-other": 8}
+    assert manager.get_num_tokens(zero_requests, {req_id: [0] * 7 for req_id in zero_requests}) == 2
     assert not manager.batch_can_replay(has_prefill=False)
-    plan = manager.take_plan(["zero"])
-    np.testing.assert_array_equal(plan.scheduled_drafts, [7])
-    np.testing.assert_array_equal(plan.query_offsets, [0, 1])
-    np.testing.assert_array_equal(plan.logits_offsets, [0, 1])
+    plan = manager.take_plan(list(zero_requests))
+    assert plan.verified_drafts == 0
+    np.testing.assert_array_equal(plan.scheduled_drafts, [7, 7])
+    np.testing.assert_array_equal(plan.query_offsets, [0, 1, 2])
+    np.testing.assert_array_equal(plan.logits_offsets, [0, 1, 2])
+
+
+@pytest.mark.parametrize("full_replay", [False, True])
+def test_log_uses_completed_replay_and_actual_batch_rows(full_replay):
+    manager = make_manager()
+    manager._logger = Mock()
+    input_batch = SimpleNamespace(
+        has_prefill=False,
+        num_reqs=2,
+        num_draft_tokens_per_req=np.array([7, 7]),
+        num_draft_tokens=4,
+        num_tokens=6,
+        num_tokens_after_padding=8 if full_replay else 6,
+    )
+    manager.record_batch(input_batch, full_replay=full_replay, can_replay=True)
+    manager._logger.note_graph_mode.assert_called_once_with("FULL" if full_replay else "NONE")
+    manager._logger.record.assert_called_once_with(
+        num_reqs=2,
+        scheduled_drafts=14,
+        admitted_drafts=4,
+        verify_tokens=6,
+        padded_tokens=input_batch.num_tokens_after_padding,
+        resident_requests=5,
+        resident_cap_total=18,
+        fallback_reason=None if full_replay else "no_bucket",
+    )
 
 
 def test_lifecycle_preemption_re_registration_and_slot_reuse():

@@ -92,20 +92,19 @@ class FixedVerificationManager:
     def clear_plan(self) -> None:
         self._rows = None
 
-    def record_plan(self, plan, batch_desc, *, has_prefill: bool, can_replay: bool) -> None:
+    def record_batch(self, input_batch, *, full_replay: bool, can_replay: bool) -> None:
         if self._logger is None:
             return
-        self._logger.note_graph_mode(batch_desc.cg_mode)
-        if batch_desc.cg_mode.name != "FULL":
-            reason = "prefill" if has_prefill else "no_bucket" if can_replay else "non_speculative_batch"
-        else:
-            reason = None
+        self._logger.note_graph_mode("FULL" if full_replay else "NONE")
+        reason = None
+        if not full_replay:
+            reason = "prefill" if input_batch.has_prefill else "no_bucket" if can_replay else "non_speculative_batch"
         self._logger.record(
-            num_reqs=len(plan.scheduled_tokens),
-            scheduled_drafts=int(plan.scheduled_drafts.sum()),
-            admitted_drafts=plan.verified_drafts,
-            verify_tokens=int(plan.query_offsets[-1]),
-            padded_tokens=batch_desc.num_tokens,
+            num_reqs=input_batch.num_reqs,
+            scheduled_drafts=int(input_batch.num_draft_tokens_per_req.sum()),
+            admitted_drafts=input_batch.num_draft_tokens,
+            verify_tokens=input_batch.num_tokens,
+            padded_tokens=input_batch.num_tokens_after_padding,
             resident_requests=len(self.request_caps),
             resident_cap_total=self.resident_cap_total,
             fallback_reason=reason,

@@ -28,16 +28,10 @@ def verification_graph_mode(config) -> str:
 
 def validate_scenario_verification_config(config, ascend_config) -> None:
     scenario = ascend_config.scenario_verification_config
-    if not scenario.enabled and scenario.default_verify_tokens is None:
-        return
-    spec = config.speculative_config
-    if scenario.default_verify_tokens is not None:
-        if spec is None:
-            raise ValueError("scenario_verification_config.default_verify_tokens requires speculative decoding")
-        scenario.validate_width(spec.num_speculative_tokens + 1)
     if not scenario.enabled:
         return
 
+    spec = config.speculative_config
     parallel = config.parallel_config
     if not config.use_v2_model_runner:
         raise ValueError("Scenario verification requires Model Runner V2")
@@ -45,6 +39,11 @@ def validate_scenario_verification_config(config, ascend_config) -> None:
         raise ValueError("Scenario verification requires DSpark, DFlash, EAGLE/EAGLE3 or MTP")
     if spec.enable_adaptive_verification:
         raise ValueError("Scenario verification is incompatible with enable_adaptive_verification")
+    if spec.uses_dynamic_speculative_decoding():
+        raise ValueError(
+            "Scenario verification requires a fixed draft width. Remove num_speculative_tokens_per_batch_size"
+        )
+    scenario.validate_width(spec.num_speculative_tokens + 1)
     validate_verification_topology(config, "scenario")
     if parallel.data_parallel_size != 1:
         raise ValueError("Scenario verification requires DP=1")

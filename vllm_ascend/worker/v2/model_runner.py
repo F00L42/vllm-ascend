@@ -715,6 +715,7 @@ class NPUModelRunner(GPUModelRunner):
         fixed_verification = self._fixed_verification
         if fixed_verification is not None:
             self.av_batch_is_pure_spec_decode = dummy_run or is_profile
+            self.cudagraph_manager.full_replay_completed = False
         elif not dummy_run and not is_profile:
             scheduled = getattr(scheduler_output, "num_scheduled_tokens", None) or {}
             spec = getattr(scheduler_output, "scheduled_spec_decode_tokens", None) or {}
@@ -737,6 +738,18 @@ class NPUModelRunner(GPUModelRunner):
                     valid_dummy_state_slots=valid_dummy_state_slots,
                 )
                 forward_failed = False
+                if (
+                    fixed_verification is not None
+                    and not (dummy_run or is_profile)
+                    and scheduler_output.total_num_scheduled_tokens
+                    and scheduler_output.scheduled_spec_decode_tokens
+                ):
+                    assert self.execute_model_state is not None
+                    fixed_verification.record_batch(
+                        self.execute_model_state.input_batch,
+                        full_replay=self.cudagraph_manager.full_replay_completed,
+                        can_replay=self.av_batch_is_pure_spec_decode,
+                    )
             finally:
                 if fixed_verification is not None:
                     fixed_verification.clear_plan()
@@ -952,12 +965,6 @@ class NPUModelRunner(GPUModelRunner):
             cu_num_logits_np = plan.logits_offsets
             total_num_logits = int(cu_num_logits_np[-1])
             cu_num_logits = async_copy_to_gpu(cu_num_logits_np, device=self.device)
-            fixed_verification.record_plan(
-                plan,
-                batch_desc,
-                has_prefill=batch_req_state.has_prefill,
-                can_replay=self.av_batch_is_pure_spec_decode,
-            )
             # The existing host snapshot gives the exact beginning of the step.
             # Keep S in the scheduler view and correct the FIA host lengths to T.
             self.input_buffers.seq_lens_np[:num_reqs] -= num_scheduled_tokens_np - np.diff(plan.query_offsets)
@@ -1409,12 +1416,17 @@ class NPUModelRunner(GPUModelRunner):
             target_backends - gdn_backends - {AscendAttentionBackend, AscendFA4TargetBackend}
         ):
             raise ValueError(f"Scenario verification does not support the loaded target backends {target_names}")
-        if graph.cudagraph_mode != CUDAGraphMode.FULL_DECODE_ONLY or not graph.varlen_decode or not graph.capture_sizes:
+        if graph.cudagraph_mode != CUDAGraphMode.FULL_DECODE_ONLY or not graph.varlen_decode:
             raise ValueError(f"Scenario verification requires ragged FULL_DECODE_ONLY with {target_names}")
+        # capture_sizes comes from the generated descriptors, not the CLI sizes.
+        max_capture_size = max(graph.capture_sizes, default=0)
+        anchor_and_one_draft = 2
+        if max_capture_size < anchor_and_one_draft:
+            raise ValueError("Scenario verification requires a FULL decode graph that can hold an anchor and a draft")
         if gdn_backends & target_backends:
             if not 1 <= self.num_speculative_steps <= 15:
                 raise ValueError("Scenario verification with GDN requires 1 <= num_speculative_tokens <= 15")
-            if max(graph.capture_sizes) < self.max_num_reqs:
+            if max_capture_size < self.max_num_reqs:
                 raise ValueError("Scenario verification with GDN requires a capture size covering max_num_seqs")
         logger.info(
             "Scenario verification enabled with ragged FULL_DECODE_ONLY. target=%s draft=%s draft_backends=%s",

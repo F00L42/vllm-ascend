@@ -681,10 +681,7 @@ class AscendConfig:
     # the max_num_batched_tokens that sequence-parallel writeback corrected).
     def derive_and_validate(self, vllm_config: VllmConfig) -> AscendConfig:
         vc = vllm_config
-        if (
-            self.scenario_verification_config.enabled
-            or self.scenario_verification_config.default_verify_tokens is not None
-        ):
+        if self.scenario_verification_config.enabled:
             # Import after vLLM config initialization to avoid a platform import cycle.
             from vllm_ascend.worker.v2.spec_decode.verification_config import validate_scenario_verification_config
 
