@@ -1808,3 +1808,11 @@
 #   Upstream ownership: vLLM's factory and GPU runner dispatch hook.
 #   Future plan: remove these hooks once upstream supports the Ascend ragged
 #   state-operator contract and eager cost initialization for hybrid GDN.
+
+# ** File: platform/patch_scene_aware_verification.py **
+# Wrap the inner Chat, Completions and Responses serving methods and
+# InputProcessor._validate_params on vLLM v0.30.0. The adapters use the
+# owning engine's configuration and carry the normalized request width in
+# SamplingParams.extra_args. The outer serving methods retain their cleanup.
+# Replace these wrappers when upstream provides an engine-bound request
+# validation hook and an OpenAI request extension for plugin parameters.

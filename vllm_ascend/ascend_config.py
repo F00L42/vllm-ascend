@@ -31,6 +31,7 @@ from vllm.utils.math_utils import cdiv
 from vllm_ascend.config_utils import config
 from vllm_ascend.device.device_config import is_950
 from vllm_ascend.device.hardware_profile import DeviceAdaptorFamily, HardwareCapability, get_current_hardware_profile
+from vllm_ascend.scene_aware_verification import ScenarioVerificationConfig
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -630,6 +631,9 @@ class AscendConfig:
     dynamic_spec_config: DynamicSpecConfig = dataclasses.field(default_factory=lambda: DynamicSpecConfig())
     # Still factory-injected: construction depends on vllm_config.
     sparse_kv_offload_config: Any = dataclasses.field(kw_only=True)
+    scenario_verification_config: ScenarioVerificationConfig = dataclasses.field(
+        default_factory=ScenarioVerificationConfig
+    )
     kvpp_config: KVPPConfig = dataclasses.field(default_factory=KVPPConfig, kw_only=True)
 
     # ---- derived fields: sentinel default, after-validator overwrites ----
@@ -677,6 +681,14 @@ class AscendConfig:
     # the max_num_batched_tokens that sequence-parallel writeback corrected).
     def derive_and_validate(self, vllm_config: VllmConfig) -> AscendConfig:
         vc = vllm_config
+        if (
+            self.scenario_verification_config.enabled
+            or self.scenario_verification_config.default_verify_tokens is not None
+        ):
+            # Import after vLLM config initialization to avoid a platform import cycle.
+            from vllm_ascend.worker.v2.spec_decode.verification_config import validate_scenario_verification_config
+
+            validate_scenario_verification_config(vc, self)
         engram_config = getattr(vc, "engram_config", None)
         if (
             engram_config is not None

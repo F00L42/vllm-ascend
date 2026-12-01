@@ -2632,6 +2632,9 @@ def test_custom_target_sliding_window_uses_standard_backend(monkeypatch, non_cau
         "av_capture_too_large",
         "av_draft_backend",
         "av_no_confidence_head",
+        "scenario_dspark",
+        "scenario_dflash2",
+        "scenario_capture_too_large",
     ],
 )
 def test_qwen_fa4_target_and_draft_selection(monkeypatch, blocker):
@@ -2639,8 +2642,10 @@ def test_qwen_fa4_target_and_draft_selection(monkeypatch, blocker):
     monkeypatch.setenv("VLLM_ASCEND_DSPARK_AV_ADAPT", "0" if blocker == "av_upstream" else "1")
     monkeypatch.setenv("VLLM_ASCEND_DSPARK_AV_GRAPH", "uniform" if blocker == "av_uniform" else "ragged")
     use_av = bool(blocker and blocker.startswith("av_"))
-    is_dflash = blocker in ("dflash2", "plain_dflash")
-    expect_fa4 = blocker in (None, "dflash2", "av_ragged")
+    scenario = bool(blocker and blocker.startswith("scenario_"))
+    is_dflash2 = blocker in ("dflash2", "scenario_dflash2")
+    is_dflash = is_dflash2 or blocker == "plain_dflash"
+    expect_fa4 = blocker in (None, "dflash2", "av_ragged", "scenario_dspark", "scenario_dflash2")
     target_head = 128 if blocker == "target_head" else 256
     target_dtype = torch.float32 if blocker == "target_dtype" else torch.bfloat16
     draft_head = 64 if blocker == "draft_head" else 128
@@ -2648,6 +2653,7 @@ def test_qwen_fa4_target_and_draft_selection(monkeypatch, blocker):
     target_kv_dtype = "fp8" if blocker == "kv_quant" else "auto"
     config = SimpleNamespace(
         use_v2_model_runner=True,
+        additional_config={"scenario_verification_config": {"enabled": scenario}},
         model_config=SimpleNamespace(
             architecture="Qwen3_5ForConditionalGeneration",
             get_head_size=lambda: target_head,
@@ -2663,8 +2669,8 @@ def test_qwen_fa4_target_and_draft_selection(monkeypatch, blocker):
             draft_model_config=SimpleNamespace(
                 get_head_size=lambda: draft_head,
                 dtype=torch.bfloat16,
-                architectures=["DFlash2DraftModel" if blocker == "dflash2" else "DFlashDraftModel"],
-                hf_config=SimpleNamespace(enable_confidence_head=blocker != "av_no_confidence_head"),
+                architectures=["DFlash2DraftModel" if is_dflash2 else "DFlashDraftModel"],
+                hf_config=SimpleNamespace(enable_confidence_head=not scenario and blocker != "av_no_confidence_head"),
             ),
             attention_backend=AttentionBackendEnum.FLASH_ATTN if blocker == "av_draft_backend" else None,
             kv_cache_dtype=draft_kv_dtype,
@@ -2683,7 +2689,9 @@ def test_qwen_fa4_target_and_draft_selection(monkeypatch, blocker):
             cudagraph_mode=CUDAGraphMode.FULL_AND_PIECEWISE
             if blocker == "av_piecewise"
             else CUDAGraphMode.FULL_DECODE_ONLY,
-            cudagraph_capture_sizes=[8, 256] if blocker == "av_capture_too_large" else [8, 16],
+            cudagraph_capture_sizes=[8, 256]
+            if blocker in ("av_capture_too_large", "scenario_capture_too_large")
+            else [8, 16],
         ),
         scheduler_config=SimpleNamespace(max_num_seqs=16),
         uniform_decode_query_len=8,

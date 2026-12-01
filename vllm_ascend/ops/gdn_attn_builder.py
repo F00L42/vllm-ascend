@@ -41,6 +41,9 @@ from vllm_ascend.ops.triton.fla.utils import (
     prepare_update_chunk_offsets,
 )
 from vllm_ascend.ops.triton.mamba.gdn_state_indices import fused_gdn_spec_metadata, fused_gdn_state_indices
+from vllm_ascend.scene_aware_verification import scenario_verification_enabled
+from vllm_ascend.worker.v2.spec_decode.dspark.av_config import av_graph_pins_gdn_axis
+from vllm_ascend.worker.v2.spec_decode.verification_config import uses_variable_length_verification
 
 _GDN_CHUNK_SIZE = 64
 # Keep this aligned with solve_tril.LARGE_BLOCK_T in ops/triton/fla/solve_tril.py.
@@ -409,30 +412,16 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
         device: torch.device,
     ):
         super().__init__(kv_cache_spec, layer_names, vllm_config, device)
-        from vllm_ascend.worker.v2.spec_decode.dspark.av_config import adaptive_verification_enabled
-
-        # Gate ragged-decode GDN metadata on the adapted AV manager.
-        self.adaptive_verification_enabled = adaptive_verification_enabled(vllm_config)
+        self.adaptive_verification_enabled = uses_variable_length_verification(vllm_config)
         spec = vllm_config.speculative_config
-        if spec is not None and getattr(spec, "enable_adaptive_verification", False):
-            if not self.adaptive_verification_enabled:
-                raise ValueError("Dynamic GDN verification requires the Ascend DCUT adaptive-verification path")
+        confidence_av = spec is not None and getattr(spec, "enable_adaptive_verification", False)
+        if confidence_av and not self.adaptive_verification_enabled:
+            raise ValueError("Dynamic GDN verification requires the Ascend DCUT adaptive-verification path")
 
-        # Adaptive verification gives each request its own verification length,
-        # so its batches are ragged. That is a different contract from the
-        # untrimmed fixed-K one and it is what fixes the GDN request axis below,
-        # independently of whether this run is eager or captured.
-        self.ragged_spec_decode = bool(spec is not None and getattr(spec, "enable_adaptive_verification", False))
-        # Opt-in until the rest of the fixed-axis contract lands. Pinning the
-        # GDN axis alone leaves the attention request axis and the persistent
-        # seq_lens mirror still following the batch, so it is a half-applied
-        # contract rather than a safer one: the padding rows it creates are
-        # inert for GDN and not yet accounted for on those sides. It is also
-        # a no-op when max_num_seqs equals the live request count, which is
-        # why it looked harmless where it was first exercised.
-        from vllm_ascend.worker.v2.spec_decode.dspark.av_config import av_graph_pins_gdn_axis
-
-        self.ragged_spec_decode = self.ragged_spec_decode and av_graph_pins_gdn_axis()
+        # Ragged replay keeps a fixed state axis while updating live query offsets.
+        self.ragged_spec_decode = scenario_verification_enabled(vllm_config) or (
+            confidence_av and av_graph_pins_gdn_axis()
+        )
 
         # B_gdn -- the request axis the GDN state operators see. Under the ragged
         # contract it is the service maximum for every graph bucket, never the

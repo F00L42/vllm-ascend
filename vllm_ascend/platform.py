@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import math
 import os
+import sys
 from importlib import import_module, util
 from typing import TYPE_CHECKING, Any, get_args
 from uuid import uuid4
@@ -36,10 +37,12 @@ os.environ["VLLM_DISABLE_SHARED_EXPERTS_STREAM"] = "1"
 from vllm_ascend.ascend_config import KVPPConfig, get_ascend_config, init_ascend_config
 from vllm_ascend.device.hardware_profile import (
     AttentionBackendFamily,
+    DeviceAdaptorFamily,
     HardwareCapability,
     QuantizationBackendFamily,
     get_current_hardware_profile,
 )
+from vllm_ascend.scene_aware_verification import scenario_verification_enabled
 
 # isort: off
 from vllm_ascend.utils import (
@@ -384,6 +387,10 @@ class NPUPlatform(Platform):
         )
 
         register_deepseek_v4_vision_config_convertor()
+        if parser is not None or "vllm.entrypoints.launchers.api_server.entry" in sys.modules:
+            from vllm_ascend.patch.platform.patch_scene_aware_verification import install_http_request_adapters
+
+            install_http_request_adapters()
 
         # For online serving, "ascend" quantization method is not a choice natively,
         # so we need to add "ascend" quantization method to quantization methods list
@@ -597,6 +604,13 @@ class NPUPlatform(Platform):
             enable_shared_expert_dp=ascend_config.enable_shared_expert_dp,
             enable_dsa_cp=ascend_config.enable_dsa_cp,
         )
+        if scenario_verification_enabled(vllm_config):
+            from vllm.config.compilation import CUDAGraphMode
+
+            if get_current_hardware_profile().device_adaptor_family == DeviceAdaptorFamily.COMPATIBILITY:
+                raise ValueError("Scenario verification is unavailable on Ascend 310P")
+            if vllm_config.compilation_config.cudagraph_mode != CUDAGraphMode.FULL_DECODE_ONLY:
+                raise ValueError("Scenario verification requires FULL_DECODE_ONLY ACL Graph")
         _configure_fa4_target_attention(vllm_config, ascend_config)
 
         # 8.Setup worker class, custom ops and scheduler (ascend_config -> vllm_config).
@@ -827,33 +841,35 @@ def _configure_fa4_target_attention(vllm_config: VllmConfig, ascend_config: Asce
     ):
         return
 
-    if spec.enable_adaptive_verification:
-        if not spec.use_dspark():
+    scenario_enabled = scenario_verification_enabled(vllm_config)
+    if spec.enable_adaptive_verification or scenario_enabled:
+        verification = "scenario verification" if scenario_enabled else "DSpark adaptive verification"
+        if not scenario_enabled and not spec.use_dspark():
             return
         from vllm.config.compilation import CUDAGraphMode
 
-        from vllm_ascend.worker.v2.spec_decode.dspark.av_config import (
-            GRAPH_MODE_RAGGED,
-            adaptive_verification_enabled,
-            av_graph_mode,
+        from vllm_ascend.worker.v2.spec_decode.dspark.av_config import GRAPH_MODE_RAGGED
+        from vllm_ascend.worker.v2.spec_decode.verification_config import (
+            uses_variable_length_verification,
+            verification_graph_mode,
         )
 
         compilation = vllm_config.compilation_config
         if (
-            model.is_moe
+            (model.is_moe and not scenario_enabled)
             or parallel.data_parallel_size != 1
             or vllm_config.cache_config.mamba_cache_mode != "align"
             or compilation.cudagraph_mode != CUDAGraphMode.FULL_DECODE_ONLY
             or model.enforce_eager
             or ascend_config.xlite_graph_config.enabled
             or ascend_config.finegrained_tp_config.lmhead_tensor_parallel_size > 0
-            or not adaptive_verification_enabled(vllm_config)
-            or av_graph_mode() != GRAPH_MODE_RAGGED
+            or not uses_variable_length_verification(vllm_config)
+            or verification_graph_mode(vllm_config) != GRAPH_MODE_RAGGED
         ):
             logger.info_once(
-                "Skipping FA4 target attention with DSpark adaptive verification. It requires a dense Qwen hybrid "
-                "with Mamba cache align, DP=1, LM head TP disabled, and Ascend ragged FULL_DECODE_ONLY "
-                "without eager execution or Xlite."
+                "Skipping FA4 target attention with %s. It requires Mamba cache align, DP=1, LM head TP disabled, "
+                "and Ascend ragged FULL_DECODE_ONLY without eager execution or Xlite.",
+                verification,
             )
             return
 
@@ -862,8 +878,8 @@ def _configure_fa4_target_attention(vllm_config: VllmConfig, ascend_config: Asce
         # The graph manager only captures ragged decode buckets within the decode token limit.
         if not any(max_num_seqs <= size <= max_decode_tokens for size in compilation.cudagraph_capture_sizes or ()):
             logger.info_once(
-                "Skipping FA4 target attention with DSpark adaptive verification. "
-                "A decode graph capture size between %d and %d tokens is required.",
+                "Skipping FA4 target attention with %s. A decode graph capture size between %d and %d is required.",
+                verification,
                 max_num_seqs,
                 max_decode_tokens,
             )
@@ -872,12 +888,13 @@ def _configure_fa4_target_attention(vllm_config: VllmConfig, ascend_config: Asce
         # The per-kind override below also reaches the draft, where it takes precedence over the global backend.
         if spec.attention_backend not in (None, AttentionBackendEnum.CUSTOM):
             logger.info_once(
-                "Skipping FA4 target attention with DSpark adaptive verification because the draft requests %s. "
+                "Skipping FA4 target attention with %s because the draft requests %s. "
                 "Use the default draft backend or CUSTOM for Ascend FA4/FIA Sink selection.",
+                verification,
                 spec.attention_backend,
             )
             return
-        if not getattr(spec.draft_model_config.hf_config, "enable_confidence_head", False):
+        if not scenario_enabled and not getattr(spec.draft_model_config.hf_config, "enable_confidence_head", False):
             logger.info_once(
                 "Skipping FA4 target attention with DSpark adaptive verification because the draft checkpoint "
                 "configuration does not enable a confidence head."

@@ -6,9 +6,11 @@ from contextlib import AbstractContextManager
 from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.worker.gpu import model_runner as upstream
 from vllm.v1.worker.gpu.dp_utils import dispatch_cg_and_sync_dp as _dispatch_cg_and_sync_dp
+from vllm.v1.worker.gpu.spec_decode.rejection_sampler import get_max_chunk_logits
 
 from vllm_ascend.attention.context_parallel.common_cp import is_pcp_decode_sharding_enabled
 from vllm_ascend.worker.utils import copy_kv_cache_blocks_inplace
+from vllm_ascend.worker.v2.spec_decode.fixed_verification import FixedVerificationManager
 
 
 # TODO: Remove once upstream GPUModelRunner dispatches sharded PCP decode with
@@ -96,7 +98,7 @@ def initialize_kv_cache(
         req_states=self.req_states,
         query_start_loc=self.input_buffers.query_start_loc,
         num_bonus_tokens=self.model_state.num_new_sampled_tokens_per_step,
-        max_total_logits=upstream.get_max_chunk_logits(self.vocab_size),
+        max_total_logits=get_max_chunk_logits(self.vocab_size),
         vllm_config=self.vllm_config,
         target_layer_names=target_attn_layer_names,
         additional_attn_cg_support=additional_attn_cg_support,
@@ -139,7 +141,7 @@ def initialize_kv_cache(
     piecewise_capture_available = bool(
         upstream.envs.VLLM_USE_BREAKABLE_CUDAGRAPH or upstream.has_compiled_submodule(self.model)
     )
-    if self.adaptive_verification is not None:
+    if self.adaptive_verification is not None and not isinstance(self.adaptive_verification, FixedVerificationManager):
         self.compilation_config.cudagraph_mode = upstream.resolve_adaptive_cudagraph_mode(
             self.compilation_config.cudagraph_mode,
             piecewise_capture_available=piecewise_capture_available,

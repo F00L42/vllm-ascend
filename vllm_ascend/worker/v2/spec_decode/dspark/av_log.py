@@ -27,6 +27,9 @@ class AVLogger:
         self._untrusted = 0
         self._out_of_range = 0
         self._graph_modes: dict[str, int] = {}
+        self._padded_tokens = 0
+        self._resident: tuple[int, int] | None = None
+        self._fallbacks: dict[str, int] = {}
         self._conf_moved: int | None = None
         self._conf_steps = 0
         self._emitted = False
@@ -82,6 +85,10 @@ class AVLogger:
         capacities: Sequence[int] | None = None,
         untrusted_rows: int = 0,
         out_of_range_rows: int = 0,
+        padded_tokens: int | None = None,
+        resident_requests: int = 0,
+        resident_cap_total: int = 0,
+        fallback_reason: str | None = None,
     ) -> None:
         self._steps += 1
         self._reqs += num_reqs
@@ -101,6 +108,11 @@ class AVLogger:
             self._prefill_steps += 1
         self._untrusted += untrusted_rows
         self._out_of_range += out_of_range_rows
+        if padded_tokens is not None:
+            self._padded_tokens += padded_tokens
+            self._resident = (resident_requests, resident_cap_total)
+        if fallback_reason is not None:
+            self._fallbacks[fallback_reason] = self._fallbacks.get(fallback_reason, 0) + 1
         if capacities is not None:
             self._capacities = tuple(int(c) for c in capacities)
         # Always emit for the very first recorded step. A run shorter than one
@@ -127,8 +139,16 @@ class AVLogger:
         if self._graph_modes:
             modes = ",".join(f"{name}={count}" for name, count in sorted(self._graph_modes.items()))
             suffix += f" | graph={modes}"
+        if self._resident is not None:
+            requests, cap = self._resident
+            suffix += (
+                f" | padded_tokens={self._padded_tokens / steps:.2f}"
+                f" | trimmed_drafts={self._scheduled - self._admitted}"
+                f" | resident_requests={requests} resident_cap_total={cap}"
+                f" | fallbacks={self._fallbacks}"
+            )
         if self._untrusted:
-            suffix = f" | untrusted_rows={self._untrusted}"
+            suffix += f" | untrusted_rows={self._untrusted}"
             if self._out_of_range:
                 suffix += f" (out_of_range={self._out_of_range})"
         logger.warning(
@@ -156,5 +176,8 @@ class AVLogger:
         self._untrusted = 0
         self._out_of_range = 0
         self._graph_modes = {}
+        self._padded_tokens = 0
+        self._resident = None
+        self._fallbacks.clear()
         self._conf_moved = None
         self._conf_steps = 0

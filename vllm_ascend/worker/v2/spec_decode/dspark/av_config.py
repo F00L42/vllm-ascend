@@ -8,6 +8,7 @@ ragged; explicit none/uniform modes remain useful for compatibility comparisons.
 from vllm.logger import logger
 
 import vllm_ascend.envs as envs_ascend
+from vllm_ascend.worker.v2.spec_decode.verification_config import validate_verification_topology
 
 GRAPH_MODE_NONE = "none"
 GRAPH_MODE_UNIFORM = "uniform"
@@ -67,14 +68,7 @@ def _validate_adaptive_verification(config) -> None:
                 "The adaptive verification lane requires --enforce-eager and an eager drafter "
                 "unless VLLM_ASCEND_DSPARK_AV_GRAPH selects a graph mode"
             )
-    parallel = config.parallel_config
-    if any(
-        getattr(parallel, key, 1) != 1
-        for key in ("pipeline_parallel_size", "prefill_context_parallel_size", "decode_context_parallel_size")
-    ):
-        raise ValueError("Ascend adaptive verification currently requires PP=PCP=DCP=1")
-    if config.lora_config is not None or getattr(parallel, "enable_dbo", False):
-        raise ValueError("Ascend adaptive verification does not support LoRA or DBO")
+    validate_verification_topology(config, "adaptive")
     if not 1 <= spec.num_speculative_tokens <= 15:
         raise ValueError("Ascend GDN verification requires 1 <= num_speculative_tokens <= 15")
 

@@ -51,6 +51,7 @@ from vllm.v1.worker.gpu.model_runner import (
     GPUModelRunner,
 )
 from vllm.v1.worker.gpu.model_states.mamba_hybrid import MambaHybridModelState
+from vllm.v1.worker.gpu.spec_decode.speculator import DraftModelSpeculator
 
 import vllm_ascend.envs as envs_ascend
 from vllm_ascend.ascend_config import get_ascend_config
@@ -130,7 +131,14 @@ from vllm_ascend.worker.v2.pp_transport import (
     use_legacy_spec_pp,
 )
 from vllm_ascend.worker.v2.spec_decode import init_speculator
+from vllm_ascend.worker.v2.spec_decode.dspark.adaptive_verification import AscendAdaptiveVerificationManager
+from vllm_ascend.worker.v2.spec_decode.dspark.av_config import GRAPH_MODE_NONE, GRAPH_MODE_RAGGED, GRAPH_MODE_UNIFORM
 from vllm_ascend.worker.v2.spec_decode.eagle.speculator import AscendEagleSpeculator
+from vllm_ascend.worker.v2.spec_decode.fixed_verification import FixedVerificationManager
+from vllm_ascend.worker.v2.spec_decode.verification_config import (
+    uses_variable_length_verification,
+    verification_graph_mode,
+)
 from vllm_ascend.worker.v2.states import AscendRequestState
 from vllm_ascend.worker.v2.utils import (
     AscendV2KVBlockZeroer,
@@ -470,10 +478,7 @@ class NPUModelRunner(GPUModelRunner):
                 if sparse_cfg.use_fused_copy_sfa
                 else set()
             )
-        from vllm_ascend.worker.v2.spec_decode.dspark.av_config import adaptive_verification_enabled
-
-        # Gate ragged metadata and graph dispatch on the adapted AV manager.
-        self.adaptive_verification_enabled = adaptive_verification_enabled(self.vllm_config)
+        self.adaptive_verification_enabled = uses_variable_length_verification(self.vllm_config)
         with graph_manager_wrapper(self):
             super().initialize_kv_cache(
                 kv_cache_config,
@@ -544,25 +549,29 @@ class NPUModelRunner(GPUModelRunner):
             for groups in self.attn_groups
             for group in groups
         )
+        target_backends = {
+            group.backend
+            for groups in self.attn_groups
+            for group in groups
+            if any(name not in draft_layer_names for name in group.layer_names)
+        }
         if envs_ascend.VLLM_ASCEND_FA4_TARGET_ATTN:
-            target_backends = {
-                group.backend
-                for groups in self.attn_groups
-                for group in groups
-                if any(name not in draft_layer_names for name in group.layer_names)
-            }
             self._use_fa4_target_attention = AscendFA4TargetBackend in target_backends and target_backends <= {
                 AscendFA4TargetBackend,
                 AscendGDNAttentionBackend,
                 AscendGDNFusedAttentionBackend,
                 AscendGDNHostMetadataBackend,
             }
-            if AscendFA4TargetBackend in target_backends and getattr(
-                self.speculative_config, "enable_adaptive_verification", False
+            if AscendFA4TargetBackend in target_backends and (
+                self._fixed_verification is not None
+                or getattr(self.speculative_config, "enable_adaptive_verification", False)
             ):
                 self._validate_fa4_adaptive_verification()
                 self._use_fa4_adaptive_verification = True
-                logger.info("FA4 target attention enabled for ragged DSpark adaptive verification.")
+        if self._fixed_verification is not None:
+            self._validate_scenario_verification_backends(target_backends)
+        elif self._use_fa4_adaptive_verification:
+            logger.info("FA4 target attention enabled for ragged DSpark adaptive verification.")
 
         # Legacy (pre-AuxOutput) R3 path; the getattr keeps MRv2 startable on a
         # vLLM lane where ModelConfig no longer exposes the flag.
@@ -642,6 +651,28 @@ class NPUModelRunner(GPUModelRunner):
             layer = self.compilation_config.static_forward_context[layer_name]
             layer.impl.bind_copy_sfa_kv_cache(manager, layer_name)
 
+    @property
+    def _fixed_verification(self) -> FixedVerificationManager | None:
+        manager = getattr(self, "adaptive_verification", None)
+        return manager if isinstance(manager, FixedVerificationManager) else None
+
+    def add_requests(self, scheduler_output: SchedulerOutput) -> None:
+        manager = self._fixed_verification
+        if manager is None:
+            super().add_requests(scheduler_output)
+            return
+        caps = {req.req_id: manager.resolve_cap(req.sampling_params) for req in scheduler_output.scheduled_new_reqs}
+        super().add_requests(scheduler_output)
+        for req_id, cap in caps.items():
+            manager.register_request(req_id, cap)
+
+    def _remove_request(self, req_id: str) -> bool:
+        removed = super()._remove_request(req_id)
+        manager = self._fixed_verification
+        if removed and manager is not None:
+            manager.remove_request(req_id)
+        return removed
+
     @torch.inference_mode()
     def execute_model(
         self,
@@ -681,7 +712,10 @@ class NPUModelRunner(GPUModelRunner):
         # Only from a real step. A dummy or profile run carries a synthetic
         # scheduler output that would read as mixed and leave the flag set for
         # whatever ran next, including graph capture.
-        if not dummy_run and not is_profile:
+        fixed_verification = self._fixed_verification
+        if fixed_verification is not None:
+            self.av_batch_is_pure_spec_decode = dummy_run or is_profile
+        elif not dummy_run and not is_profile:
             scheduled = getattr(scheduler_output, "num_scheduled_tokens", None) or {}
             spec = getattr(scheduler_output, "scheduled_spec_decode_tokens", None) or {}
             self.av_batch_is_pure_spec_decode = bool(scheduled) and len(spec) == len(scheduled)
@@ -704,6 +738,9 @@ class NPUModelRunner(GPUModelRunner):
                 )
                 forward_failed = False
             finally:
+                if fixed_verification is not None:
+                    fixed_verification.clear_plan()
+                    self.av_batch_is_pure_spec_decode = True
                 finish_execution = getattr(self.model_state, "finish_execution", None)
                 if finish_execution is not None:
                     finish_execution(failed=forward_failed)
@@ -832,6 +869,8 @@ class NPUModelRunner(GPUModelRunner):
         if self._uses_flashmla and batch_state is not None:
             # The backend order must precede derived inputs and graph dispatch.
             batch_state, uniform_token_count = prepare_flashmla_batch_req_state(batch_state, uniform_token_count)
+        if (manager := self._fixed_verification) is not None and batch_state is not None:
+            self.av_batch_is_pure_spec_decode = manager.batch_can_replay(batch_state.has_prefill)
         return batch_state, uniform_token_count
 
     def _check_finegrained_tp_graph_step(self, cg_mode: CUDAGraphMode) -> None:
@@ -875,15 +914,29 @@ class NPUModelRunner(GPUModelRunner):
         idx_mapping = async_copy_to_gpu(idx_mapping_np, device=self.device)
         num_reqs = len(req_ids)
 
-        num_valid_tokens = num_scheduled_tokens_np
-        if scheduler_output.scheduled_spec_decode_tokens:
-            num_valid_tokens = np.array(
-                [
-                    num_toks - len(scheduler_output.scheduled_spec_decode_tokens.get(i, []))
-                    for num_toks, i in zip(num_scheduled_tokens_np, req_ids)
-                ],
+        draft_tokens = scheduler_output.scheduled_spec_decode_tokens
+        fixed_verification = self._fixed_verification
+        if fixed_verification is not None and vllm_model_runner.envs.VLLM_MOE_SKIP_PADDING:
+            self.input_buffers.is_padding[:num_tokens].fill_(False)
+            self.input_buffers.is_padding[num_tokens:num_tokens_after_padding].fill_(True)
+        plan = fixed_verification.take_plan(req_ids) if fixed_verification is not None and draft_tokens else None
+        num_draft_tokens_per_req = None
+        if plan is not None:
+            if (
+                not np.array_equal(plan.scheduled_tokens, num_scheduled_tokens_np)
+                or plan.query_offsets[-1] != num_tokens
+            ):
+                raise RuntimeError("Scenario verification plan does not match scheduled tokens")
+            num_draft_tokens_per_req = plan.scheduled_drafts
+        elif draft_tokens:
+            num_draft_tokens_per_req = np.fromiter(
+                (len(draft_tokens.get(req_id, ())) for req_id in req_ids),
                 dtype=np.int32,
+                count=num_reqs,
             )
+        num_valid_tokens = (
+            num_scheduled_tokens_np - num_draft_tokens_per_req if draft_tokens else num_scheduled_tokens_np
+        )
         attn_state = build_attn_state(
             self.vllm_config,
             self.input_buffers.seq_lens_np,
@@ -893,10 +946,22 @@ class NPUModelRunner(GPUModelRunner):
             kv_cache_config=self.kv_cache_config,
         )
 
-        # Get the number of draft tokens for each request.
-        draft_tokens = scheduler_output.scheduled_spec_decode_tokens
-        num_draft_tokens_per_req = None
-        if not draft_tokens:
+        num_bonus_tokens = self.model_state.num_new_sampled_tokens_per_step
+        if plan is not None:
+            total_num_draft_tokens = plan.verified_drafts
+            cu_num_logits_np = plan.logits_offsets
+            total_num_logits = int(cu_num_logits_np[-1])
+            cu_num_logits = async_copy_to_gpu(cu_num_logits_np, device=self.device)
+            fixed_verification.record_plan(
+                plan,
+                batch_desc,
+                has_prefill=batch_req_state.has_prefill,
+                can_replay=self.av_batch_is_pure_spec_decode,
+            )
+            # The existing host snapshot gives the exact beginning of the step.
+            # Keep S in the scheduler view and correct the FIA host lengths to T.
+            self.input_buffers.seq_lens_np[:num_reqs] -= num_scheduled_tokens_np - np.diff(plan.query_offsets)
+        elif num_draft_tokens_per_req is None:
             # No draft token scheduled (common case).
             total_num_draft_tokens = 0
             total_num_logits = num_reqs
@@ -905,12 +970,6 @@ class NPUModelRunner(GPUModelRunner):
             expanded_idx_mapping = idx_mapping
             expanded_local_pos = torch.zeros(num_reqs, dtype=torch.int32, device=self.device)
         else:
-            num_draft_tokens_per_req = np.fromiter(
-                (len(draft_tokens.get(req_id, ())) for req_id in req_ids),
-                dtype=np.int32,
-                count=num_reqs,
-            )
-            num_bonus_tokens = self.model_state.num_new_sampled_tokens_per_step
             total_num_draft_tokens = int(num_draft_tokens_per_req.sum())
             total_num_logits = num_reqs * num_bonus_tokens + total_num_draft_tokens
             num_logits = num_draft_tokens_per_req + num_bonus_tokens
@@ -921,7 +980,9 @@ class NPUModelRunner(GPUModelRunner):
 
         adaptive_verification_manager = self.adaptive_verification
         adaptive_verification_active = (
-            adaptive_verification_manager is not None and num_draft_tokens_per_req is not None
+            fixed_verification is None
+            and adaptive_verification_manager is not None
+            and num_draft_tokens_per_req is not None
         )
         num_scheduled_tokens_upper_bound = num_scheduled_tokens_np
         if adaptive_verification_active:
@@ -940,8 +1001,11 @@ class NPUModelRunner(GPUModelRunner):
         # Inputs are still global here; eager PCP descriptors carry local counts.
         num_reqs_padded = max(num_reqs, graph_num_reqs or 0)
         query_start_loc_np = np.empty(self.max_num_reqs + 2, dtype=np.int32)
-        query_start_loc_np[0] = 0
-        np.cumsum(num_scheduled_tokens_np, out=query_start_loc_np[1 : num_reqs + 1])
+        if plan is not None:
+            query_start_loc_np[: num_reqs + 1] = plan.query_offsets
+        else:
+            query_start_loc_np[0] = 0
+            np.cumsum(num_scheduled_tokens_np, out=query_start_loc_np[1 : num_reqs + 1])
         # Pad for full CUDA graph mode.
         # Some attention backends like FA3 require query_start_loc to be non-decreasing.
         query_start_loc_np[num_reqs + 1 :] = num_tokens
@@ -962,6 +1026,10 @@ class NPUModelRunner(GPUModelRunner):
                 uniform_query_len=batch_desc.uniform_token_count,
             )
 
+        if plan is not None and self.use_fia and batch_desc.cg_mode == CUDAGraphMode.FULL:
+            query_start_loc_np, num_reqs_padded = self._pad_adaptive_query_start_loc_for_fia(
+                num_tokens_after_padding, num_reqs_padded, num_reqs, query_start_loc_np
+            )
         query_start_loc = self.input_buffers.query_start_loc
         async_copy_to_gpu(query_start_loc_np, out=query_start_loc)
 
@@ -976,7 +1044,7 @@ class NPUModelRunner(GPUModelRunner):
                 query_start_loc_np[: num_reqs + 1] = query_start_loc[: num_reqs + 1].cpu().numpy()
                 query_start_loc_np[num_reqs + 1 :] = int(query_start_loc_np[num_reqs])
 
-        if self.use_fia and adaptive_verification_manager:
+        if self.use_fia and adaptive_verification_manager is not None and fixed_verification is None:
             if batch_desc.cg_mode == CUDAGraphMode.FULL:
                 query_start_loc_np, num_reqs_padded = self._pad_adaptive_query_start_loc_for_fia(
                     num_tokens_after_padding,
@@ -1316,20 +1384,68 @@ class NPUModelRunner(GPUModelRunner):
         # counters. K3's non-MLA attention uses the KDA device-length path.
         return all_mla_use_flashmla(self.model)
 
-    def _validate_fa4_adaptive_verification(self) -> None:
-        from vllm_ascend.worker.v2.spec_decode.dspark.adaptive_verification import AscendAdaptiveVerificationManager
-
+    def _validate_scenario_verification_backends(self, target_backends) -> None:
         graph = self.cudagraph_manager
+        gdn_backends = {AscendGDNAttentionBackend, AscendGDNFusedAttentionBackend, AscendGDNHostMetadataBackend}
+        draft_name = type(self.speculator).__name__
+        target_names = sorted(backend.get_name() for backend in target_backends)
+        if not isinstance(self.speculator, DraftModelSpeculator):
+            raise ValueError(f"Scenario verification requires a draft model speculator, got {draft_name}")
+        draft_backends = {group.backend for groups in self.speculator.attn_groups for group in groups}
+        draft_backend_names = sorted(backend.get_name() for backend in draft_backends)
+        if not draft_backends or draft_backends - {
+            AscendAttentionBackend,
+            AscendFA4Backend,
+            AscendFA4TargetBackend,
+            AscendFA4WindowBackend,
+            AscendFIASinkBackend,
+        }:
+            raise ValueError(
+                f"Scenario verification does not support {draft_name} with draft backends {draft_backend_names}"
+            )
+        if envs_ascend.VLLM_ASCEND_FA4_TARGET_ATTN and not self._use_fa4_target_attention:
+            raise ValueError(f"Scenario verification requested FA4 target attention, but loaded {target_names}")
+        if not target_backends & {AscendAttentionBackend, AscendFA4TargetBackend} or (
+            target_backends - gdn_backends - {AscendAttentionBackend, AscendFA4TargetBackend}
+        ):
+            raise ValueError(f"Scenario verification does not support the loaded target backends {target_names}")
+        if graph.cudagraph_mode != CUDAGraphMode.FULL_DECODE_ONLY or not graph.varlen_decode or not graph.capture_sizes:
+            raise ValueError(f"Scenario verification requires ragged FULL_DECODE_ONLY with {target_names}")
+        if gdn_backends & target_backends:
+            if not 1 <= self.num_speculative_steps <= 15:
+                raise ValueError("Scenario verification with GDN requires 1 <= num_speculative_tokens <= 15")
+            if max(graph.capture_sizes) < self.max_num_reqs:
+                raise ValueError("Scenario verification with GDN requires a capture size covering max_num_seqs")
+        logger.info(
+            "Scenario verification enabled with ragged FULL_DECODE_ONLY. target=%s draft=%s draft_backends=%s",
+            target_names,
+            draft_name,
+            draft_backend_names,
+        )
+
+    def _validate_fa4_adaptive_verification(self) -> None:
+        graph = self.cudagraph_manager
+        fixed_verification = self._fixed_verification is not None
         if (
             not self._use_fa4_target_attention
-            or not isinstance(self.adaptive_verification, AscendAdaptiveVerificationManager)
-            or not getattr(self.speculator, "use_confidence_head", False)
+            or (
+                not fixed_verification
+                and (
+                    not isinstance(self.adaptive_verification, AscendAdaptiveVerificationManager)
+                    or not getattr(self.speculator, "use_confidence_head", False)
+                )
+            )
             or graph.cudagraph_mode != CUDAGraphMode.FULL_DECODE_ONLY
             or not getattr(graph, "av_refuse_impure_batches", False)
             or not graph.varlen_decode
             or max(graph.capture_sizes, default=0) < self.max_num_reqs
             or not self._fa4_draft_attention_uses_device_lengths()
         ):
+            if fixed_verification:
+                raise ValueError(
+                    "FA4 scenario verification requires ragged FULL_DECODE_ONLY, a capture size covering "
+                    "max_num_seqs, and target and draft attention backends that use device lengths"
+                )
             raise ValueError(
                 "FA4 target attention with DSpark adaptive verification requires a loaded confidence head, "
                 "the Ascend ragged FULL_DECODE_ONLY manager with a capture size covering max_num_seqs, "
@@ -1582,14 +1698,7 @@ def graph_manager_wrapper(model_runner):
     ):
         mode_for_manager = None
         if getattr(model_runner, "adaptive_verification_enabled", False):
-            from vllm_ascend.worker.v2.spec_decode.dspark.av_config import (
-                GRAPH_MODE_NONE,
-                GRAPH_MODE_RAGGED,
-                GRAPH_MODE_UNIFORM,
-                av_graph_mode,
-            )
-
-            mode = av_graph_mode()
+            mode = verification_graph_mode(vllm_config)
             mode_for_manager = mode
             if mode == GRAPH_MODE_NONE:
                 # v0.28 unconditionally upgrades AV to FULL_AND_PIECEWISE. With no
@@ -1669,9 +1778,7 @@ def graph_manager_wrapper(model_runner):
             varlen_decode=varlen_decode,
             ubatch_runner=ubatch_runner,
         )
-        # Short-circuited: GRAPH_MODE_RAGGED is imported inside the lane branch,
-        # so a runner that is not on the lane must not reach the comparison.
-        if mode_for_manager is not None and mode_for_manager == GRAPH_MODE_RAGGED:
+        if mode_for_manager == GRAPH_MODE_RAGGED:
             # A plain attribute this repo owns, read back where the dispatch is
             # already intercepted. Nothing here restates a signature or a field
             # list belonging to vllm.

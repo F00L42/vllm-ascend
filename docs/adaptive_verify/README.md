@@ -4,6 +4,8 @@
 设备端 survival top-k 和 ragged full graph；按 confidence 裁剪每个请求的 draft 后缀。
 裁剪会改变每步验证的 token 数，不改变 target 对输出 token 的最终判定。
 
+业务可通过 [场景感知校验](scenario_verification.md) 为每个请求指定固定校验预算。
+
 ## 开启方式
 
 ```bash

@@ -5,10 +5,13 @@ import torch
 import vllm.v1.worker.gpu.model_runner as model_runner
 from torch.overrides import TorchFunctionMode
 from vllm.config import get_current_vllm_config
+from vllm.distributed import get_tensor_model_parallel_rank
 from vllm.v1.worker.gpu.spec_decode import adaptive_verification
 
 import vllm_ascend.envs as envs_ascend
+from vllm_ascend.scene_aware_verification import read_scenario_verification_config
 from vllm_ascend.worker.v2.spec_decode.dspark.av_config import adaptive_verification_enabled
+from vllm_ascend.worker.v2.spec_decode.fixed_verification import FixedVerificationManager
 
 
 def _index_fill(tensor, dim, index, value):
@@ -54,13 +57,26 @@ _original_factory = getattr(
 
 @wraps(_original_factory)
 def _maybe_create_adaptive_verification_manager(**kwargs):
+    config = kwargs.get("vllm_config")
+    if config is not None:
+        scenario = read_scenario_verification_config(config)
+        if scenario.enabled:
+            steps = config.speculative_config.num_speculative_tokens
+            if kwargs["num_bonus_tokens"] != 1:
+                raise ValueError("Scenario verification requires one bonus token per sampling step")
+            if steps + 1 > kwargs["max_total_logits"]:
+                raise ValueError(
+                    f"Scenario verification width {steps + 1} exceeds the sampler chunk capacity "
+                    f"of {kwargs['max_total_logits']} logits rows per request"
+                )
+            return FixedVerificationManager(scenario, steps, log=get_tensor_model_parallel_rank() == 0)
+
     # Preserve the ordinary path without a config lookup. The explicit
     # AV validation lane requires AV to be enabled by the speculator.
     if not kwargs["enable_adaptive_verification"]:
         if envs_ascend.VLLM_ASCEND_DSPARK_EAGER_UPSTREAM_AV:
             raise ValueError("The explicit DSpark adaptive-verification lane requires an AV-enabled speculator")
         return _original_factory(**kwargs)
-    config = kwargs.get("vllm_config")
     if config is None:
         config = get_current_vllm_config()
 

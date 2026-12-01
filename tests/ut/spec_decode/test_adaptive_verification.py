@@ -237,6 +237,14 @@ def config_gate(upstream=False, graph_mode="", gdn_fixed_axis=False, adapt=True)
         VLLM_ASCEND_DSPARK_GDN_FIXED_AXIS=gdn_fixed_axis,
         VLLM_ASCEND_DSPARK_AV_ADAPT=adapt,
     )
+    shared_source = source.parent.parent / "verification_config.py"
+    shared = ast.parse(shared_source.read_text())
+    topology = next(
+        node
+        for node in shared.body
+        if isinstance(node, ast.FunctionDef) and node.name == "validate_verification_topology"
+    )
+    module.body.insert(0, topology)
     namespace = {"envs_ascend": SimpleNamespace(**envs), "logger": logging.getLogger("av_config_stub")}
     exec(compile(module, str(source), "exec"), namespace)
     return namespace
@@ -331,10 +339,8 @@ def load_method(relative, class_name, method_name, namespace):
     return namespace[method_name]
 
 
-def test_zero_draft_decode_preserves_previous_accepted_selector(monkeypatch):
-    config_module = types.ModuleType(f"{PKG}.av_config")
-    config_module.adaptive_verification_enabled = lambda _: True
-    monkeypatch.setitem(sys.modules, config_module.__name__, config_module)
+@pytest.mark.parametrize("scenario", [False, True])
+def test_zero_draft_decode_preserves_previous_accepted_selector(scenario):
     method = load_method(
         "vllm_ascend/worker/v2/model_states/mamba_hybrid.py",
         "AscendMambaHybridModelState",
@@ -345,6 +351,8 @@ def test_zero_draft_decode_preserves_previous_accepted_selector(monkeypatch):
             "CUDAGraphMode": SimpleNamespace(FULL="full"),
             "MambaHybridAttnMetadata": lambda **kwargs: SimpleNamespace(**kwargs),
             "build_attn_metadata": lambda **kwargs: kwargs,
+            "scenario_verification_enabled": lambda config: scenario,
+            "uses_variable_length_verification": lambda config: True,
         },
     )
     state = SimpleNamespace(
@@ -360,9 +368,9 @@ def test_zero_draft_decode_preserves_previous_accepted_selector(monkeypatch):
         num_tokens=7,
         is_prefilling_np=np.array([False, False, True]),
         idx_mapping=torch.tensor([1, 0, 2]),
-        num_scheduled_tokens=np.array([1, 2, 4]),
+        num_scheduled_tokens=np.array([1, 1 if scenario else 2, 4]),
         max_query_len=None,
-        num_draft_tokens_per_req=np.array([0, 1, 0]),
+        num_draft_tokens_per_req=None if scenario else np.array([0, 1, 0]),
         query_start_loc=torch.tensor([0, 1, 3, 7]),
         query_start_loc_np=np.array([0, 1, 3, 7]),
         seq_lens=torch.tensor([30, 20, 4]),
@@ -375,7 +383,8 @@ def test_zero_draft_decode_preserves_previous_accepted_selector(monkeypatch):
     result = method(state, batch, "none", (), torch.empty(0), [], None)
     metadata = result["model_specific_attn_metadata"]
     torch.testing.assert_close(metadata.num_accepted_tokens, torch.tensor([6, 2, 1]))
-    np.testing.assert_array_equal(metadata.num_decode_draft_tokens_cpu.numpy(), [0, 1, -1])
+    expected_drafts = [0, 0, -1] if scenario else [0, 1, -1]
+    np.testing.assert_array_equal(metadata.num_decode_draft_tokens_cpu.numpy(), expected_drafts)
 
 
 def test_every_per_request_buffer_has_the_padding_row():
@@ -554,13 +563,6 @@ def _graph_factory(monkeypatch, mode, keep_piecewise=False):
     import ast
     from contextlib import contextmanager
 
-    config_module = types.ModuleType(f"{PKG}.av_config")
-    config_module.GRAPH_MODE_NONE = "none"
-    config_module.GRAPH_MODE_UNIFORM = "uniform"
-    config_module.GRAPH_MODE_RAGGED = "ragged"
-    config_module.av_graph_mode = lambda: mode
-    monkeypatch.setitem(sys.modules, config_module.__name__, config_module)
-
     path = ROOT / "vllm_ascend/worker/v2/model_runner.py"
     tree = ast.parse(path.read_text())
     wanted = ("graph_manager_wrapper",)
@@ -625,6 +627,10 @@ def _graph_factory(monkeypatch, mode, keep_piecewise=False):
         # these tests exercise the shipping path.
         "envs_ascend": SimpleNamespace(VLLM_ASCEND_DSPARK_AV_KEEP_PIECEWISE=keep_piecewise),
         "ModelAclGraphManager": _StubManager,
+        "GRAPH_MODE_NONE": "none",
+        "GRAPH_MODE_UNIFORM": "uniform",
+        "GRAPH_MODE_RAGGED": "ragged",
+        "verification_graph_mode": lambda config: mode,
     }
     exec(compile(code, str(path), "exec"), namespace)
     return namespace["graph_manager_wrapper"], upstream
@@ -1059,6 +1065,7 @@ def test_factory_preserves_ordinary_path_and_selects_renamed_manager(monkeypatch
         "_original_factory": lambda **kwargs: fallback,
         "get_current_vllm_config": lambda: config,
         "adaptive_verification_enabled": lambda cfg: cfg is config,
+        "read_scenario_verification_config": lambda cfg: SimpleNamespace(enabled=False),
     }
     exec(compile(ast.Module(body=[factory], type_ignores=[]), str(source), "exec"), namespace)
     create = namespace["_maybe_create_adaptive_verification_manager"]

@@ -36,9 +36,11 @@ from vllm.v1.worker.mamba_utils import (
 )
 from vllm.v1.worker.utils import AttentionGroup
 
+from vllm_ascend.scene_aware_verification import scenario_verification_enabled
 from vllm_ascend.worker.v2.attn_utils import build_attn_metadata
 from vllm_ascend.worker.v2.input_batch import AscendInputBatch
 from vllm_ascend.worker.v2.model_states.default import AscendModelState
+from vllm_ascend.worker.v2.spec_decode.verification_config import uses_variable_length_verification
 
 # Copy block size used by the upstream fused mamba kernels.
 _COPY_BLOCK_SIZE = 1024
@@ -308,12 +310,12 @@ class AscendMambaHybridModelState(MambaHybridModelState, AscendModelState):
 
             num_decode_draft_tokens_np = np.full(num_reqs, -1, dtype=np.int32)
             num_draft_tokens_per_req = input_batch.num_draft_tokens_per_req
+            if num_draft_tokens_per_req is None and scenario_verification_enabled(self.vllm_config):
+                num_draft_tokens_per_req = np.zeros(input_batch.num_reqs, dtype=np.int32)
             if num_draft_tokens_per_req is not None:
                 is_decode = input_batch.num_scheduled_tokens == num_draft_tokens_per_req + 1
                 spec_decode_mask = (num_draft_tokens_per_req > 0) & is_decode
-                from vllm_ascend.worker.v2.spec_decode.dspark.av_config import adaptive_verification_enabled
-
-                if adaptive_verification_enabled(self.vllm_config):
+                if uses_variable_length_verification(self.vllm_config):
                     # A zero-draft decode still needs the previous accepted
                     # selector. Keep it on the fixed candidate-state-row path.
                     spec_decode_mask = is_decode & ~input_batch.is_prefilling_np
