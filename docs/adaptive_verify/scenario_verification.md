@@ -11,6 +11,7 @@
   "scenario_verification_config": {
     "enabled": true,
     "default_verify_tokens": null,
+    "scene_rules_path": null,
     "strict_request_validation": false,
     "log_interval": 50
   }
@@ -20,6 +21,27 @@
 将该 JSON 传给 `--additional-config`。默认关闭。开启时，`default_verify_tokens=null` 表示允许全宽 `K+1`。也可以指定 `1` 到 `K+1` 的整数作为服务默认值。合法请求整数超过 `K+1` 时默认裁到上限。设置 `strict_request_validation=true` 可改为拒绝超限请求。设置 `log_interval=0` 可关闭 worker 的周期统计。
 
 当前启动准入为 `DP=PP=PCP=DCP=1` 的标准 MRV2、ragged `FULL_DECODE_ONLY`、FIA 或 FA4 target。至少一个实际生成的 decode 图档位须容纳一个 anchor 和一个 draft token。Qwen GDN/GQA 混合模型还需要 `--mamba-cache-mode align`、`1 <= K <= 15` 和至少一个覆盖 `max_num_seqs` 的图档位。FA4 会检查实际 target 和 draft 后端。场景校验与置信度 AV 及 `num_speculative_tokens_per_batch_size` 动态草稿宽度互斥。DSA、SFA 和 Indexer 的稀疏组合暂未开放。
+
+## 按测试集自动选择预算
+
+将 `scene_rules_path` 指向 API server 可读的 YAML，例如 [合成规则示例](../../examples/scenario_verification/scene_rules.yaml)。每个 API 进程启动时编译一次。规则字段、相互覆盖的 system 前缀或超出 `1..K+1` 的预算有误时，服务会报告文件与字段。修改文件后重启 API 进程生效。省略路径可继续使用手动预算和服务默认预算。
+
+仅标准 `POST /v1/chat/completions` 在客户端省略顶层预算且未使用 beam search 时自动匹配。每个请求按以下顺序选择一次预算。
+
+1. 检查第一条非空字符串 system 消息是否以 `identity.system_prefix` 原文开头。配置了 `first_user_prefix` 或 `tools_empty` 时，也必须通过相应检查。`first_user_prefix` 读取首条 user 消息的字符串内容。
+2. 身份未命中时，读取最近一条非空 user 文本。消息包含文本块时，按顺序用换行拼接文本块。通过配置的所有 `required_all` 和至少一项 `required_any` 后加 100 分。每条命中的 `strong` 加 3 分，`weak` 加 1 分。中文和纯符号按子串匹配，其他词组按词边界匹配，字母不区分大小写。
+3. 可按场景启用 `structures`。支持 `code_block`（4 分）、`code_signature`、`latex`、`choice_list`、`count_fields`、`sql_statement`（各 3 分）以及 `numbered_steps`（每处 2 分，最多 6 分）。
+4. 最高分至少达到 `min_score`，且唯一领先至少 `min_margin` 才命中，默认分别是 3 和 1。未命中时使用 `default_verify_tokens`，未设置时使用 `K+1`。
+
+DEBUG 日志包含请求 ID、场景、最终预算、来源和回退原因。每条规则可包含 `identity`、`text` 或两者。
+
+在安装了 vLLM 和 Ascend 插件的环境中，从仓库根目录运行回放。JSONL 每行包含请求的 `messages` 和可选的 `tools`，可用 `category` 标注测试集。显式 `category: null` 表示未知请求，`--category` 可为缺少字段的行标注来源。报告按测试集汇总正确命中、错分和默认回退，并逐请求输出 ID、场景、预算和命中来源。输入使用符合自动匹配条件的请求。
+
+```bash
+python -m vllm_ascend.scene_verification_replay \
+  --rules examples/scenario_verification/scene_rules.yaml \
+  --requests requests.jsonl --num-speculative-tokens 7
+```
 
 ## 请求与回滚
 

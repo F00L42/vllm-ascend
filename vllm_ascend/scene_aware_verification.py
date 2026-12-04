@@ -16,6 +16,7 @@ class ScenarioVerificationConfig(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
     enabled: StrictBool = False
     default_verify_tokens: Annotated[int, Field(strict=True, ge=1)] | None = None
+    scene_rules_path: Annotated[str, Field(strict=True, min_length=1, pattern=r"\S")] | None = None
     strict_request_validation: StrictBool = False
     log_interval: Annotated[int, Field(strict=True, ge=0)] = 50
 

@@ -2,6 +2,7 @@
 
 import asyncio
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionRequest
@@ -14,9 +15,13 @@ from vllm.v1.engine.input_processor import InputProcessor
 
 from vllm_ascend.patch.platform.patch_scene_aware_verification import (
     _adapt_http_request,
+    _wrap_chat_startup,
     _wrap_serving_method,
     install_input_processor_adapter,
 )
+from vllm_ascend.scene_aware_verification import read_scenario_verification_config
+from vllm_ascend.scene_verification_rules import SceneDecision
+from vllm_ascend.worker.v2.spec_decode.fixed_verification import FixedVerificationManager
 
 REQUESTS = [
     (ChatCompletionRequest, {"messages": [{"role": "user", "content": "Hello"}]}),
@@ -137,3 +142,90 @@ def test_offline_validation_uses_the_bound_engine_without_mutating_params(monkey
     assert validated == [params, params]
     assert params.extra_args == {KEY: 7}
     assert small._scenario_verification_dispositions == {"clamped": 1}
+
+
+@pytest.fixture
+def chat_serving_cls():
+    class Serving:
+        create_error_response = staticmethod(create_error_response)
+
+        def __init__(self, config):
+            self.engine_client = SimpleNamespace(vllm_config=config)
+
+        @staticmethod
+        def _base_request_id(raw_request, request_id):
+            return request_id
+
+        async def create(self, request, raw_request=None):
+            if request.use_beam_search:
+                return request
+            return request.to_sampling_params(64, {})
+
+    _wrap_chat_startup(Serving)
+    _wrap_chat_startup(Serving)
+    _wrap_serving_method(Serving, "create", match_chat=True)
+    return Serving
+
+
+def chat_request(path="/v1/chat/completions"):
+    return SimpleNamespace(method="POST", scope={"route": SimpleNamespace(path=path)})
+
+
+def test_invalid_rules_fail_chat_startup(tmp_path, chat_serving_cls):
+    path = tmp_path / "bad.yaml"
+    with pytest.raises(ValueError, match=r"scene_rules_path.*bad.yaml"):
+        chat_serving_cls(engine_config(scene_rules_path=str(path)))
+    chat_serving_cls(engine_config(0, enabled=False, scene_rules_path=str(path)))
+
+
+def test_automatic_budget_matches_manual_budget_at_worker_registration(tmp_path, chat_serving_cls):
+    path = tmp_path / "scenes.yaml"
+    path.write_text(
+        "scenes: [{scene: greeting, expected_verify_tokens: 5, text: {strong: [hello]}}]",
+        encoding="utf-8",
+    )
+    config = engine_config(scene_rules_path=str(path), default_verify_tokens=7)
+    owner = chat_serving_cls(config)
+    # A request must use the startup snapshot even when the file is deleted.
+    path.unlink()
+    batch_owner = type("BatchServing", (chat_serving_cls,), {})(config)
+    assert not hasattr(batch_owner, "_scenario_verification_rules")
+
+    manager = FixedVerificationManager(read_scenario_verification_config(config), 7, log=False)
+    http = chat_request()
+    for request_id, body in (("automatic", {}), ("manual", {KEY: 5})):
+        request = ChatCompletionRequest.model_validate({**REQUESTS[0][1], **body, "request_id": request_id})
+        sampling = asyncio.run(owner.create(request, http))
+        assert sampling.extra_args == {KEY: 5}
+        manager.register_request(request_id, manager.resolve_cap(sampling))
+    assert manager.request_caps == {"automatic": 4, "manual": 4}
+    assert manager.get_num_tokens({"automatic": 8, "manual": 8}, {"automatic": range(7), "manual": range(7)}) == 10
+    assert list(manager.take_plan(["automatic", "manual"]).logits_offsets) == [0, 5, 10]
+
+    request = ChatCompletionRequest.model_validate(REQUESTS[0][1])
+    assert asyncio.run(owner.create(request)).extra_args == {KEY: 7}
+    assert asyncio.run(owner.create(request, chat_request("/v1/chat/completions/batch"))).extra_args == {KEY: 7}
+    fallback = ChatCompletionRequest.model_validate({"messages": [{"role": "user", "content": "unknown"}]})
+    assert asyncio.run(owner.create(fallback, http)).extra_args == {KEY: 7}
+    no_rules = chat_serving_cls(engine_config())
+    assert asyncio.run(no_rules.create(request, http)).extra_args == {KEY: 8}
+
+
+def test_chat_matches_once_and_explicit_and_beam_never_match(chat_serving_cls):
+    owner = chat_serving_cls(engine_config(strict_request_validation=True))
+    rules = owner._scenario_verification_rules = Mock()
+    rules.match.return_value = SceneDecision("greeting", 5, "text")
+    http = chat_request()
+    request = ChatCompletionRequest.model_validate(REQUESTS[0][1])
+    assert asyncio.run(owner.create(request, http)).extra_args == {KEY: 5}
+    rules.match.assert_called_once_with(request.messages, request.tools, 8)
+    rules.match.reset_mock()
+
+    explicit = ChatCompletionRequest.model_validate({**REQUESTS[0][1], KEY: 2, "vllm_xargs": {"keep": "yes"}})
+    assert asyncio.run(owner.create(explicit, http)).extra_args == {KEY: 2, "keep": "yes"}
+    beam = ChatCompletionRequest.model_validate({**REQUESTS[0][1], "use_beam_search": True})
+    assert asyncio.run(owner.create(beam, http)) is beam
+    for fields in ({KEY: None}, {KEY: 9}, {"vllm_xargs": {KEY: 2}}, {KEY: 2, "use_beam_search": True}):
+        invalid = ChatCompletionRequest.model_validate({**REQUESTS[0][1], **fields})
+        assert asyncio.run(owner.create(invalid, http)).error.code == 400
+    rules.match.assert_not_called()

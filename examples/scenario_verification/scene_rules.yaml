@@ -1,0 +1,23 @@
+# Synthetic examples for K=7. Budgets include the anchor token.
+min_score: 3
+min_margin: 1
+scenes:
+  - scene: example_agent
+    expected_verify_tokens: 5
+    identity:
+      system_prefix: "Example diagnostic assistant."
+      first_user_prefix: "Diagnostic request:"
+      tools_empty: true
+  - scene: example_report
+    expected_verify_tokens: 4
+    text:
+      required_all: ["Report format"]
+      required_any: ["root cause", "故障原因"]
+      strong: ["incident summary"]
+      weak: ["timeline"]
+      structures: ["numbered_steps"]
+  - scene: example_code
+    expected_verify_tokens: 6
+    text:
+      strong: ["write a function"]
+      structures: ["code_block", "code_signature"]
