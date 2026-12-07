@@ -12,7 +12,7 @@ import math
 import time
 from abc import ABC, abstractmethod
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import cached_property
 from typing import Any, ClassVar
 
@@ -151,11 +151,14 @@ def reply_label_ids(
     labels: Sequence[str] = LABELS,
     *,
     vocab_size: int | None = None,
+    tail: list[int] | None = None,
 ) -> tuple[list[int], list[int]]:
-    """The prompt's ids after its last added token, and the token each of
-    ``labels`` adds after them as the first token of the reply. Raises
-    ValueError if a label is not one distinct token there."""
-    tail = prompt_tail(tokenizer, prompt_ids)
+    """Return the reply boundary and the one token each label appends to it.
+
+    By default the boundary is the suffix after the last added token.
+    """
+    if tail is None:
+        tail = prompt_tail(tokenizer, prompt_ids)
     text = tokenizer.decode(tail)
     ids: list[int] = []
     forbidden = set(tokenizer.all_special_ids) | set(tokenizer.get_added_vocab().values())
@@ -181,13 +184,16 @@ def type_label_ids(
     prompt_ids: Sequence[int],
     *,
     vocab_size: int | None = None,
+    choice_labels: Sequence[str] = CHOICE_LABELS_128,
+    tail: list[int] | None = None,
 ) -> dict[str, int]:
     """The reply's first token for each label of every registered question
     type. Raises ValueError as reply_label_ids does."""
     label_ids: dict[str, int] = {}
     for qtype in QUESTION_TYPES.values():
-        _, ids = reply_label_ids(tokenizer, prompt_ids, qtype.label_set, vocab_size=vocab_size)
-        for label, token_id in zip(qtype.label_set, ids):
+        labels = choice_labels if qtype.name == "choice" else qtype.label_set
+        _, ids = reply_label_ids(tokenizer, prompt_ids, labels, vocab_size=vocab_size, tail=tail)
+        for label, token_id in zip(labels, ids):
             if any(old_label != label and old_id == token_id for old_label, old_id in label_ids.items()):
                 raise ValueError(f"label {label!r} shares token ID {token_id} with another label")
             label_ids[label] = token_id
@@ -212,21 +218,27 @@ class NextTokenStrategy(ReadStrategy):
 
     #: Images are shrunk to at most this many pixels before the processor.
     max_image_pixels: ClassVar[int | None] = None
+    choice_labels: ClassVar[tuple[str, ...]] = CHOICE_LABELS_128
 
     def __init__(self, context: ReadContext):
         super().__init__(context)
         # Every prompt ends with the same generation prompt, so a label's token
         # is the same for every question.
         prompt = self._generation_prompt()
-        self.tail = prompt_tail(self._tokenizer(), prompt)
+        self.tail = self._reply_tail(prompt)
         self.label_ids = type_label_ids(
             self._tokenizer(),
             prompt,
             vocab_size=context.engine_client.model_config.get_vocab_size(),
+            choice_labels=self.choice_labels,
+            tail=self.tail,
         )
 
     def _tokenizer(self) -> TokenizerLike:
         return self.context.online_renderer.renderer.get_tokenizer()
+
+    def _reply_tail(self, prompt_ids: list[int]) -> list[int]:
+        return prompt_tail(self._tokenizer(), prompt_ids)
 
     def _generation_prompt(self) -> list[int]:
         """A chat prompt's ids up to the generation prompt, with thinking off."""
@@ -261,6 +273,9 @@ class NextTokenStrategy(ReadStrategy):
         """The user turn: the state, then the question."""
         return f"{state}\n\n{question.type.prompt(question)}"
 
+    def _question_for_read(self, question: Question) -> Question:
+        return question
+
     async def _image_parts(self, urls: Sequence[str]) -> list[dict[str, Any]]:
         """The images as chat content parts, fetched once so that every
         question reads the same pictures."""
@@ -275,7 +290,7 @@ class NextTokenStrategy(ReadStrategy):
         return [{"type": "image_pil", "image_pil": image} for image in images]
 
     def limits(self) -> DecisionLimits:
-        return DecisionLimits(max_questions=64, max_options=len(CHOICE_LABELS_128))
+        return DecisionLimits(max_questions=64, max_options=len(self.choice_labels))
 
     def _read_request(
         self, chat_template_kwargs: dict[str, Any] | None, cache_salt: str | None = None
@@ -401,7 +416,8 @@ class NextTokenStrategy(ReadStrategy):
         image_parts = await self._image_parts((media or {}).get("image", ()))
 
         slots, engine_inputs, params, prompts = [], [], [], []
-        for q in questions:
+        for question in questions:
+            q = self._question_for_read(question)
             content: Any = self._content(state, q)
             if image_parts:
                 content = [*image_parts, {"type": "text", "text": content}]
@@ -466,7 +482,30 @@ class NextTokenStrategy(ReadStrategy):
         return reads
 
 
+class MinistralNextTokenStrategy(NextTokenStrategy):
+    """Text Decisions for the Ministral Instruct chat template."""
+
+    # Replace the Qwen labels split by Ministral's tokenizer at [/INST].
+    choice_labels = tuple(
+        label
+        for label in CHOICE_LABELS_128
+        if label not in ("AJ", "AQ", "AW", "BH", "BK", "BX", "CW", "DV", "DW", "DY")
+    ) + ("EF", "EG", "EK", "EL", "EM", "EN", "EO", "EP", "EQ", "ER")
+
+    def _question_for_read(self, question: Question) -> Question:
+        if question.type.name == "choice":
+            return replace(question, labels=self.choice_labels[: len(question.options)])
+        return question
+
+    def _reply_tail(self, prompt_ids: list[int]) -> list[int]:
+        boundary_id = self._tokenizer().get_added_vocab().get("[/INST]")
+        if boundary_id is None or prompt_ids[-1:] != [boundary_id]:
+            raise ValueError("Ministral Decisions requires a chat template ending with the [/INST] token")
+        return [boundary_id]
+
+
 READ_STRATEGIES: dict[str, type[ReadStrategy]] = {
+    "Mistral3ForConditionalGeneration": MinistralNextTokenStrategy,
     "Qwen3ForCausalLM": NextTokenStrategy,
     "Qwen3_5ForConditionalGeneration": NextTokenStrategy,
     "Qwen3_5MoeForConditionalGeneration": NextTokenStrategy,
