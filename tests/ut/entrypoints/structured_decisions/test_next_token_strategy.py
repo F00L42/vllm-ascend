@@ -43,6 +43,7 @@ from vllm_ascend.entrypoints.structured_decisions.serving import (
 )
 from vllm_ascend.entrypoints.structured_decisions.strategies import (
     READ_STRATEGIES,
+    MinistralNextTokenStrategy,
     NextTokenStrategy,
     ReadContext,
     common_prefix_len,
@@ -503,8 +504,11 @@ def test_unsupported_architectures_tasks_and_modes_are_not_enabled(architecture,
         )
 
 
-def test_backport_registry_is_limited_to_official_qwen_scope():
-    assert set(READ_STRATEGIES) == set(ARCHITECTURES)
+def test_registry_adds_ministral_to_the_backport():
+    architecture = "Mistral3ForConditionalGeneration"
+    assert set(READ_STRATEGIES) == {*ARCHITECTURES, architecture}
+    config = SimpleNamespace(architecture=architecture, logprobs_mode="raw_logprobs")
+    assert select_read_strategy(cast("ModelConfig", config), ("generate",)) is MinistralNextTokenStrategy
 
 
 @pytest.mark.parametrize("salt", ["", "a/b", "a\\b", "a@b", "a\x00b", "x" * 129, 7])
@@ -1013,3 +1017,90 @@ async def test_branch_failure_closes_other_pending_engine_generators(setup_servi
         await asyncio.wait_for(service.create_decision(two_questions()), timeout=1)
     await asyncio.wait_for(all_closed.wait(), timeout=1)
     assert sorted(closed) == ["decision-fixed-0", "decision-fixed-1"]
+
+
+class MinistralTokenizer(Tokenizer):
+    """Transformers 5.14 exposes [/INST] in the added vocabulary."""
+
+    all_special_ids = []
+
+    @staticmethod
+    def pair_ids():
+        return {label: 11000 + i for i, label in enumerate(MinistralNextTokenStrategy.choice_labels[len(LABELS) :])}
+
+    def get_added_vocab(self):
+        return {"[/INST]": 10000}
+
+    def encode(self, text, **kwargs):
+        if text.startswith("[/INST]"):
+            return [10000, *super().encode(text.removeprefix("[/INST]"), **kwargs)]
+        return super().encode(text, **kwargs)
+
+    def decode(self, tokens):
+        return super().decode(tokens).replace("<assistant>", "[/INST]")
+
+    def apply_chat_template(self, messages, **kwargs):
+        assert kwargs.get("enable_thinking") is False
+        text = "\n".join(m["role"] + ": " + m["content"] for m in messages)
+        return self.encode(text) + [10000]
+
+
+@pytest.fixture
+def ministral_service(setup_service):
+    old, engine, renderer = setup_service
+    engine.model_config.architecture = "Mistral3ForConditionalGeneration"
+    renderer.tokenizer = MinistralTokenizer()
+    strategy = MinistralNextTokenStrategy(old.strategy.context)
+    return ServingStructuredDecisions(old.models, strategy), engine, renderer
+
+
+@pytest.mark.asyncio
+async def test_ministral_batch_uses_the_actual_reply_boundary(ministral_service):
+    service, engine, renderer = ministral_service
+    body = request(instructions="Use the system instructions")
+    body.questions.update(
+        StructuredDecisionRequest(
+            state="unused",
+            questions={
+                "urgent": {"type": "noul"},
+                "tone": {"type": "score", "criteria": ["calm", "annoyed", "furious"]},
+                "wide": {"type": "choice", "criteria": dict.fromkeys(map(str, range(128)))},
+            },
+        ).questions
+    )
+    response = await service.create_decision(body)
+    assert isinstance(response, StructuredDecisionResponse)
+    assert list(response.answers) == ["team", "urgent", "tone", "wide"]
+    assert response.usage.output_tokens == len(body.questions)
+    team = response.answers["team"]
+    assert team["choice"] == "shipping"
+    assert team["probabilities"] == pytest.approx({"billing": 0.2, "shipping": 0.8})
+    assert team["confidence"] == pytest.approx(0.16)
+    assert response.diagnostics["team"].label_mass == pytest.approx(0.20)
+    assert response.diagnostics["team"].argmax_is_label is False
+    assert response.answers["urgent"]["noul"] == pytest.approx(0.2)
+    assert response.answers["tone"]["score"] == pytest.approx(1.2)
+    assert sum(response.answers["wide"]["probabilities"].values()) == pytest.approx(1.0)
+    assert len(response.answers["wide"]["probabilities"]) == 128
+    messages = renderer.calls[-1][0][0]
+    assert messages[0] == {"role": "system", "content": "Use the system instructions"}
+    assert "EF: 118" in messages[1]["content"]
+    assert "AJ:" not in messages[1]["content"]
+    strategy = service.strategy
+    assert isinstance(strategy, MinistralNextTokenStrategy)
+    assert engine.calls[-1][1].logprob_token_ids == [strategy.label_ids[label] for label in strategy.choice_labels]
+    assert all(call[1].max_tokens == 1 and call[0]["prompt_token_ids"][-1] == 10000 for call in engine.calls)
+
+
+@pytest.mark.asyncio
+async def test_ministral_rejects_changed_boundary_and_excess_choices(ministral_service):
+    service, engine, renderer = ministral_service
+    renderer.bad_tail = True
+    response = await service.create_decision(request())
+    assert isinstance(response, ErrorResponse)
+    assert "end the prompt differently" in response.error.message
+    body = request(questions={"wide": {"type": "choice", "criteria": dict.fromkeys(map(str, range(129)))}})
+    response = await service.create_decision(body)
+    assert isinstance(response, ErrorResponse)
+    assert "at most 128 options" in response.error.message
+    assert engine.calls == []
