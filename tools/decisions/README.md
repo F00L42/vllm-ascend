@@ -122,3 +122,41 @@ Ascend revision. Repeat its checks with the target weights and hardware.
 Verify ACLGraph, tensor parallelism and concurrent speculative generation
 separately when used in deployment. Record label completeness, answer
 accuracy and latency separately.
+
+## Verify speculative mixed batches
+
+Use a dedicated MRV2 instance with a compatible target and draft model. Start
+from the checkout root. This test worker observes request metadata and the
+sampling result on each rank. Use the standard worker for production.
+
+```bash
+export PYTHONPATH="$PWD:${PYTHONPATH:-}"
+export VLLM_USE_V2_MODEL_RUNNER=1
+vllm serve /models/qwen36 --tensor-parallel-size 2 --max-num-seqs 8 \
+  --host 127.0.0.1 --port 8010 --max-model-len 4096 \
+  --enable-prefix-caching --logprobs-mode raw_logprobs \
+  --enable-batch-sharded-sampling \
+  --speculative-config '{"method":"dspark","model":"/models/dspark","num_speculative_tokens":7}' \
+  --worker-cls tools.decisions.mixed_worker.MixedWorker >/tmp/jev-server.log 2>&1
+```
+
+Use the draft checkpoint's block size as the speculative token count.
+Run the client on the same machine, in a second shell.
+
+```bash
+python tools/decisions/verify_mixed.py --tp 2 --require-sharded \
+  --server-log /tmp/jev-server.log --output /tmp/jev-mixed.json
+```
+
+The client compares all 128 choice probabilities and diagnostics with an
+isolated request and compares greedy generation token IDs before, during
+and after the burst. It requires one local rejection sampling call to see
+both the decision and a generation with draft tokens. The gathered output
+must have 129 columns, including the sampled token. Exit code 2 means the
+HTTP checks passed but the log did not establish the requested execution path.
+
+Use `--require-graph` to require a FULL or PIECEWISE graph call on that mixed
+step. A decode-only graph can leave mixed steps in eager mode. To test adaptive
+verification separately, omit both sharding flags and add
+`"enable_adaptive_verification":true` to the speculative configuration.
+vLLM 0.30.0 does not support combining those two settings.
