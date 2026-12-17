@@ -4,7 +4,6 @@
 
 import argparse
 import json
-import re
 import statistics
 import subprocess
 import time
@@ -14,6 +13,7 @@ from threading import Barrier, Event, Thread
 from urllib.request import urlopen
 from uuid import uuid4
 
+import regex as re
 from transformers import AutoTokenizer
 
 from tools.decisions.benchmark_qwen import percentile

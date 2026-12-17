@@ -3,8 +3,8 @@
 """Test-only vLLM 0.30 worker for verify_mixed.py. Use on a dedicated server."""
 
 import json
-import re
 
+import regex as re
 from vllm.distributed import get_tp_group
 
 from vllm_ascend.worker.worker import NPUWorker
